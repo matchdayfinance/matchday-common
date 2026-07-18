@@ -134,7 +134,19 @@ window.MDF = (function () {
       event.stopPropagation(); // don't let this reach the document-level dismiss listener below
       const isOpen = panel.classList.contains('open');
       document.querySelectorAll('.mdf-info-panel.open').forEach(p => p.classList.remove('open'));
-      if (!isOpen) panel.classList.add('open');
+      if (!isOpen) {
+        // Positioned from the icon's actual rendered location (fixed,
+        // relative to the iframe's own viewport) rather than relying on
+        // the nearest CSS positioned ancestor — that approach turned out
+        // to resolve differently across different page layouts, landing
+        // the panel in the wrong place depending on surrounding structure.
+        const rect = btn.getBoundingClientRect();
+        panel.style.position = 'fixed';
+        panel.style.top = (rect.bottom + 4) + 'px';
+        panel.style.right = (window.innerWidth - rect.right) + 'px';
+        panel.style.left = 'auto';
+        panel.classList.add('open');
+      }
     });
 
     ensureDismissListener();
