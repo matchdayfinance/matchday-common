@@ -101,14 +101,26 @@ window.MDF = (function () {
    * @param {string} opts.sheetId   - Google Sheet ID
    * @param {string} opts.section   - Glossary "Section" value to match
    * @param {string} [opts.group]   - Optional "Group" value to further
-   *                                  filter within that section. Omit to
-   *                                  show every term in the section as one
-   *                                  flat list.
+   *                                  filter within that section.
+   * @param {string[]|Function} [opts.terms] - Optional list of exact
+   *                                  Measure names to restrict to — so a
+   *                                  chart only ever shows definitions for
+   *                                  the specific measures it actually
+   *                                  plots, not everything filed under its
+   *                                  Section/Group. Can be a plain array,
+   *                                  or a function returning an array —
+   *                                  the function form is re-evaluated
+   *                                  every time the panel opens (not just
+   *                                  once at page load), which matters for
+   *                                  a chart whose relevant measures
+   *                                  change depending on some other live
+   *                                  state, like which toggle view is
+   *                                  currently active.
    * @param {string} opts.buttonId  - element ID of the ⓘ button
    * @param {string} opts.panelId   - element ID of the panel div to fill
    */
   function initGlossaryIcon(opts) {
-    const { sheetId, section, group, buttonId, panelId } = opts;
+    const { sheetId, section, group, terms, buttonId, panelId } = opts;
     const btn = document.getElementById(buttonId);
     const panel = document.getElementById(panelId);
     if (!btn || !panel) {
@@ -118,23 +130,33 @@ window.MDF = (function () {
 
     panel.classList.add('mdf-info-panel');
 
-    fetchGlossary(sheetId).then(rows => {
-      const relevant = rows.filter(r => {
-        if (r.Section !== section) return false;
-        if (group && r.Group !== group) return false;
-        return true;
-      });
+    // Re-resolves and re-renders every time the panel opens, rather than
+    // once at page load — cheap, since fetchGlossary's own cache means
+    // this never triggers a fresh network request after the first call,
+    // and it's what lets `terms` be a function reflecting current state.
+    function renderPanel() {
+      fetchGlossary(sheetId).then(rows => {
+        const resolvedTerms = typeof terms === 'function' ? terms() : terms;
+        const relevant = rows.filter(r => {
+          if (r.Section !== section) return false;
+          if (group && r.Group !== group) return false;
+          if (resolvedTerms && !resolvedTerms.includes(r.Measure)) return false;
+          return true;
+        });
 
-      panel.innerHTML = relevant.length
-        ? '<dl>' + relevant.map(r => `<dt>${r.Measure}</dt><dd>${r.Definition}</dd>`).join('') + '</dl>'
-        : '<span style="font-size:12px; color:#888;">No definitions found.</span>';
-    });
+        panel.innerHTML = relevant.length
+          ? '<dl>' + relevant.map(r => `<dt>${r.Measure}</dt><dd>${r.Definition}</dd>`).join('') + '</dl>'
+          : '<span style="font-size:12px; color:#888;">No definitions found.</span>';
+      });
+    }
 
     btn.addEventListener('click', (event) => {
       event.stopPropagation(); // don't let this reach the document-level dismiss listener below
       const isOpen = panel.classList.contains('open');
       document.querySelectorAll('.mdf-info-panel.open').forEach(p => p.classList.remove('open'));
       if (!isOpen) {
+        renderPanel();
+
         // Positioned from the icon's actual rendered location (fixed,
         // relative to the iframe's own viewport) rather than relying on
         // the nearest CSS positioned ancestor — that approach turned out
