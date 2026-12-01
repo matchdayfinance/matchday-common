@@ -1,3 +1,114 @@
+// ============ MDF sheet shim ============
+// Put this at the TOP of matchday-common.js (before anything else).
+//
+// Every embed asks for its data with fetch('https://opensheet.elk.sh/<id>/<tab>').
+// This shim catches those requests and reads the same tab straight from Google
+// instead, returning it in the same shape opensheet does (a list of rows, every
+// value a string), so no embed needs to change. If Google fails or returns
+// something that doesn't look like the right tab, it falls back to opensheet.
+//
+// Two ways of reading Google:
+//  1. Default: Google's built-in export (no setup). Caveat: it guesses each
+//     column's type and can drop cells that don't fit (e.g. "n/a" in a mostly
+//     numeric column). Dates/booleans are converted to text.
+//  2. Better: paste a Google Sheets API key into SHEETS_API_KEY below. That
+//     returns the raw cell values with no type guessing, matching opensheet's
+//     ?raw=true. Restrict the key to your site in Google Cloud.
+(function () {
+  if (window.__mdfSheetShim) return;
+  window.__mdfSheetShim = true;
+
+  const SHEETS_API_KEY = '';   // optional — see note above
+
+  const REAL_FETCH = window.fetch.bind(window);
+  const OPENSHEET = /^https:\/\/opensheet\.elk\.sh\/([^\/?#]+)\/([^?#]+)/;
+  const inflight = {};         // 'id/tab' -> Promise<rows>, so one read per tab per embed
+
+  const looksLikeRows = rows =>
+    Array.isArray(rows) && rows.length > 0 &&
+    rows.some(r => r && typeof r === 'object' && Object.values(r).some(v => v !== ''));
+
+  // ---- Google: built-in export (JSON) ----
+  function cellText(cell) {
+    if (!cell || cell.v === null || cell.v === undefined) return '';
+    if (typeof cell.v === 'boolean') return cell.v ? 'TRUE' : 'FALSE';
+    if (typeof cell.v === 'string' && /^Date\(/.test(cell.v)) return cell.f || cell.v;
+    return String(cell.v);
+  }
+  function readGviz(id, tab) {
+    const url = `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:json&headers=1&sheet=${encodeURIComponent(tab)}`;
+    return REAL_FETCH(url)
+      .then(res => { if (!res.ok) throw new Error('Google HTTP ' + res.status); return res.text(); })
+      .then(text => {
+        const m = text.match(/setResponse\(([\s\S]*)\);?\s*$/);
+        if (!m) throw new Error('Unexpected Google response');
+        const obj = JSON.parse(m[1]);
+        if (obj.status !== 'ok' || !obj.table) throw new Error('Google status ' + obj.status);
+        const labels = obj.table.cols.map(c => String(c.label || '').trim());
+        return obj.table.rows.map(r => {
+          const row = {};
+          labels.forEach((label, i) => { if (label) row[label] = cellText(r.c && r.c[i]); });
+          return row;
+        });
+      });
+  }
+
+  // ---- Google: Sheets API (raw values) ----
+  function readSheetsApi(id, tab) {
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${encodeURIComponent(tab)}` +
+      `?key=${encodeURIComponent(SHEETS_API_KEY)}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`;
+    return REAL_FETCH(url)
+      .then(res => { if (!res.ok) throw new Error('Sheets API HTTP ' + res.status); return res.json(); })
+      .then(obj => {
+        const values = obj.values || [];
+        if (!values.length) return [];
+        const labels = values[0].map(v => String(v).trim());
+        return values.slice(1).map(r => {
+          const row = {};
+          labels.forEach((label, i) => {
+            if (!label) return;
+            const v = r[i];
+            row[label] = (v === undefined || v === null) ? '' : (typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(v));
+          });
+          return row;
+        });
+      });
+  }
+
+  function readOpensheet(url) {
+    return REAL_FETCH(url).then(res => {
+      if (!res.ok) throw new Error('opensheet HTTP ' + res.status);
+      return res.json();
+    }).then(rows => {
+      if (!looksLikeRows(rows)) throw new Error('opensheet returned no usable rows');
+      return rows;
+    });
+  }
+
+  function load(id, tab, originalUrl) {
+    const google = SHEETS_API_KEY ? readSheetsApi(id, tab) : readGviz(id, tab);
+    return google
+      .then(rows => { if (!looksLikeRows(rows)) throw new Error('Google returned no usable rows'); return rows; })
+      .catch(err => {
+        console.warn('[MDF] Google read of "' + tab + '" failed (' + err.message + ') — using opensheet.');
+        return readOpensheet(originalUrl);
+      });
+  }
+
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const m = url.match(OPENSHEET);
+    if (!m) return REAL_FETCH(input, init);               // anything else: untouched
+    const id = m[1], tab = decodeURIComponent(m[2]), key = id + '/' + tab;
+    if (!inflight[key]) {
+      inflight[key] = load(id, tab, url);
+      inflight[key].catch(() => { delete inflight[key]; }); // allow a later retry
+    }
+    return inflight[key].then(rows =>
+      new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  };
+})();
+// ============ end MDF sheet shim ============
 /* ==========================================================================
    matchday-common.js
    Shared utilities for the matchdayfinance.com dashboard charts.
